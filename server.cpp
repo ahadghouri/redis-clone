@@ -8,6 +8,14 @@ using namespace std;
 #include <poll.h>
 #include <vector>
 
+// this buffer is used in Conn object to store incoming and outgoing data for efficient buffer handling
+struct Buffer {
+    uint8_t *buffer_begin;
+    uint8_t *buffer_end;
+    uint8_t *data_begin;
+    uint8_t *data_end;
+};
+
 // each socket from where we will receive a connection, we'll make a Conn object of it. it will contain fd, want_read, want_write
 // and want_close. want_read true & want_write false means we are listening for new data and will store it in incoming buffer and
 // want_read false & want_Write true means we are writing new data in outgoing which needs to be sent over the socket.
@@ -17,8 +25,8 @@ struct Conn {
     bool want_read = false;
     bool want_write = false;
     bool want_close = false;
-    std::vector<uint8_t> incoming;
-    std::vector<uint8_t> outgoing;
+    Buffer incoming;
+    Buffer outgoing;
 };
 
 // this non blocks the socket that means if we didnt receive anything from the socket then give an error instead of waiting
@@ -26,34 +34,65 @@ static void fd_set_nb(int fd) {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
 }
 
-static void buf_append(std::vector<uint8_t> &buf, const uint8_t *data, size_t len) {
-    buf.insert(buf.end(), data, data + len);
+// here first we see if we have enough space to add our data at the back of the buffer. if we dont then
+// we see that if we can make space after adjusting location of current data. if we cant then
+// we allocate new memory and shift old data there and then append new data after old data.
+static void buf_append(Buffer *buf, const uint8_t *data, size_t len) {
+    size_t size = buf->data_end - buf->data_begin;
+    size_t capacity = buf->buffer_end - buf->buffer_begin;
+
+    if (buf->buffer_end - buf->data_end < len) {
+        if (capacity - size < len) {
+            size_t new_capacity = max(capacity * 2, size + len);
+            if (!new_capacity) {
+                abort();
+            }
+
+            size_t offset_begin = buf->data_begin - buf->buffer_begin;
+            size_t offset_end = buf->data_end - buf->buffer_begin;
+            buf->buffer_begin = (uint8_t *)realloc(buf->buffer_begin, new_capacity);
+            buf->buffer_end = buf->buffer_begin + new_capacity;
+            buf->data_begin = buf->buffer_begin + offset_begin;
+            buf->data_end = buf->buffer_begin + offset_end;
+
+        } else {
+            memmove(buf->buffer_begin, buf->data_begin, size);
+            buf->data_begin = buf->buffer_begin;
+            buf->data_end = buf->buffer_begin + size;
+        }
+    }
+
+    memcpy(buf->data_end, data, len);
+    buf->data_end += len;
 }
 
-static void buf_consume(std::vector<uint8_t> &buf, size_t n) {
-    buf.erase(buf.begin(), buf.begin() + n);
+// here we "delete" data by just moving the pointer forward.
+static void buf_consume(Buffer *buf, size_t n) {
+    buf->data_begin += n;
 }
 
 // first check if we received complete length of our msg, then check that if we receive our complete msg then
 // copy the msg in conn->outgoing and clear the incoming buffer
 static bool try_one_request(Conn *conn) {
-    if (conn->incoming.size() < 4) {
+
+    size_t size = conn->incoming.data_end - conn->incoming.data_begin;
+    if (size < 4) {
         return false;
     }
 
     uint32_t len = 0;
-    memcpy(&len, conn->incoming.data(), 4);
+    memcpy(&len, conn->incoming.data_begin, 4);
 
-    if (conn->incoming.size() < len + 4) {
+    if (size < len + 4) {
         return false;
     }
 
-    const uint8_t *request = &conn->incoming[4];
+    const uint8_t *request = conn->incoming.data_begin + 4;
 
     printf("Client says: %.*s\n", len, request);
-    buf_append(conn->outgoing, (const uint8_t *)&len, 4);
-    buf_append(conn->outgoing, request, len);
-    buf_consume(conn->incoming, 4 + len);
+    buf_append(&conn->outgoing, (const uint8_t *)&len, 4);
+    buf_append(&conn->outgoing, request, len);
+    buf_consume(&conn->incoming, 4 + len);
     return true;
 }
 
@@ -70,7 +109,35 @@ static Conn *handle_accept(int fd) {
     Conn* conn = new Conn();
     conn->fd = connfd;
     conn->want_read = true;
+    conn->incoming = {nullptr, nullptr, nullptr, nullptr};
+    conn->outgoing = {nullptr, nullptr, nullptr, nullptr};
     return conn;
+}
+
+// write to the socket and then empty the outgoing buffer
+static void handle_write(Conn *conn) {
+    uint8_t buf[64 * 1024];
+    size_t n = conn->outgoing.data_end - conn->outgoing.data_begin;
+    memcpy(buf, conn->outgoing.data_begin, n);
+    ssize_t rv = write(conn->fd, buf, n);
+
+    // we're calling this in handle_read as well so have to include this if block. if cant find data then we return
+    // to event loop and try again
+    if (rv < 0 && errno == EAGAIN) {
+        return;
+    }
+
+    if (rv < 0) {
+        conn->want_close = true;
+        return;
+    }
+
+    buf_consume(&conn->outgoing, (size_t)rv);
+
+    if (conn->outgoing.data_end - conn->outgoing.data_begin == 0) {
+        conn->want_write = false;
+        conn->want_read = true;
+    }
 }
 
 // read the socket and store the data in incoming buffer and then pass the conn in try_one_request
@@ -83,33 +150,16 @@ static void handle_read(Conn *conn) {
         return;
     }
 
-    buf_append(conn->incoming, buf, (size_t)rv);
-    try_one_request(conn);
+    buf_append(&conn->incoming, buf, (size_t)rv);
+    // this is done so we can empty the incoming buffer completely
+    while (try_one_request(conn)) {}
 
-    if (conn->outgoing.size() > 0) {
+    if (conn->outgoing.data_end - conn->outgoing.data_begin > 0) {
         conn->want_write = true;
         conn->want_read = false;
     }
-}
 
-// write to the socket and then empty the outgoing buffer
-static void handle_write(Conn *conn) {
-    uint8_t buf[64 * 1024];
-    size_t n = conn->outgoing.size();
-    memcpy(buf, conn->outgoing.data(), n);
-    ssize_t rv = write(conn->fd, buf, n);
-
-    if (rv < 0) {
-        conn->want_close = true;
-        return;
-    }
-
-    buf_consume(conn->outgoing, (size_t)rv);
-
-    if (conn->outgoing.size() == 0) {
-        conn->want_write = false;
-        conn->want_read = true;
-    }
+    return handle_write(conn);
 }
 
 int main() {
@@ -202,6 +252,9 @@ int main() {
             if (updated_reevents & POLLERR || conn->want_close) {
                 close(conn->fd);
                 fd2conn[conn->fd] = NULL;
+                // deallocate memory from the buffers
+                free(conn->incoming.buffer_begin);
+                free(conn->outgoing.buffer_begin);
                 delete conn;
             }
         }
