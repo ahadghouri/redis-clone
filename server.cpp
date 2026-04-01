@@ -8,54 +8,108 @@ using namespace std;
 #include <poll.h>
 #include <vector>
 
-static void fd_set_nonblock(int fd) {
-    int flags = fcntl(fd, F_GETFL, 0);
-    flags |= O_NONBLOCK;
-    fcntl(fd, F_SETFL, flags);
+// each socket from where we will receive a connection, we'll make a Conn object of it. it will contain fd, want_read, want_write
+// and want_close. want_read true & want_write false means we are listening for new data and will store it in incoming buffer and
+// want_read false & want_Write true means we are writing new data in outgoing which needs to be sent over the socket.
+// if there is any error during the process then want_close will be set to true so the connection can be closed.
+struct Conn {
+    int fd = -1;
+    bool want_read = false;
+    bool want_write = false;
+    bool want_close = false;
+    std::vector<uint8_t> incoming;
+    std::vector<uint8_t> outgoing;
+};
+
+// this non blocks the socket that means if we didnt receive anything from the socket then give an error instead of waiting
+static void fd_set_nb(int fd) {
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
 }
 
-static int32_t read_full(int fd, char *buf, size_t n) {
-    while ( n>0) {
-        ssize_t rv = read(fd, buf, n);
-        if (rv <= 0) {
-            return -1;
-        }
-        n -= rv;
-        buf += rv;
-    }
-    return 0;
+static void buf_append(std::vector<uint8_t> &buf, const uint8_t *data, size_t len) {
+    buf.insert(buf.end(), data, data + len);
 }
 
-static int32_t write_all(int fd, const char *buf, size_t n) {
-    while ( n>0) {
-        ssize_t rv = write(fd, buf, n);
-        if (rv <= 0) {
-            return -1;
-        }
-        n -= rv;
-        buf += rv;
-    }
-    return 0;
+static void buf_consume(std::vector<uint8_t> &buf, size_t n) {
+    buf.erase(buf.begin(), buf.begin() + n);
 }
 
-static int32_t one_request(int connfd) {
-    char rbuf[4100];
-    ssize_t n = read_full(connfd, rbuf, 4);
-    if (n < 0) {
-        return -1;
+// first check if we received complete length of our msg, then check that if we receive our complete msg then
+// copy the msg in conn->outgoing and clear the incoming buffer
+static bool try_one_request(Conn *conn) {
+    if (conn->incoming.size() < 4) {
+        return false;
     }
+
     uint32_t len = 0;
-    memcpy(&len, rbuf, sizeof(uint32_t));
+    memcpy(&len, conn->incoming.data(), 4);
 
-    n = read_full(connfd, rbuf, len);
-    printf("client says: %.*s\n", len, rbuf);
+    if (conn->incoming.size() < len + 4) {
+        return false;
+    }
 
-    char reply[] = "world";
-    char wbuf[4 + sizeof(reply)];
-    len = (uint32_t)strlen(reply);
-    memcpy(wbuf, &len, 4);
-    memcpy(&wbuf[4], reply, len);
-    return write_all(connfd, wbuf, 4+len);
+    const uint8_t *request = &conn->incoming[4];
+
+    printf("Client says: %.*s\n", len, request);
+    buf_append(conn->outgoing, (const uint8_t *)&len, 4);
+    buf_append(conn->outgoing, request, len);
+    buf_consume(conn->incoming, 4 + len);
+    return true;
+}
+
+// accept a connection fd, set it to non blocking & return a Conn object
+static Conn *handle_accept(int fd) {
+    struct sockaddr_in client_addr = {};
+    socklen_t addrlen = sizeof(client_addr);
+    int connfd = accept(fd, (struct sockaddr *)&client_addr, &addrlen);
+    if (connfd < 0) {
+        return NULL;
+    }
+    fd_set_nb(connfd);
+
+    Conn* conn = new Conn();
+    conn->fd = connfd;
+    conn->want_read = true;
+    return conn;
+}
+
+// read the socket and store the data in incoming buffer and then pass the conn in try_one_request
+static void handle_read(Conn *conn) {
+    uint8_t buf[64 * 1024];
+    ssize_t rv = read(conn->fd, buf, sizeof(buf));
+
+    if (rv <= 0) {
+        conn->want_close = true;
+        return;
+    }
+
+    buf_append(conn->incoming, buf, (size_t)rv);
+    try_one_request(conn);
+
+    if (conn->outgoing.size() > 0) {
+        conn->want_write = true;
+        conn->want_read = false;
+    }
+}
+
+// write to the socket and then empty the outgoing buffer
+static void handle_write(Conn *conn) {
+    uint8_t buf[64 * 1024];
+    size_t n = conn->outgoing.size();
+    memcpy(buf, conn->outgoing.data(), n);
+    ssize_t rv = write(conn->fd, buf, n);
+
+    if (rv < 0) {
+        conn->want_close = true;
+        return;
+    }
+
+    buf_consume(conn->outgoing, (size_t)rv);
+
+    if (conn->outgoing.size() == 0) {
+        conn->want_write = false;
+        conn->want_read = true;
+    }
 }
 
 int main() {
@@ -79,36 +133,76 @@ int main() {
         cout << "listen failed" << endl;
     }
 
-    vector<struct pollfd> pollfds;
-    struct pollfd pfd = { .fd = fd, .events = POLLIN };
-    pollfds.push_back(pfd);
-    fd_set_nonblock(fd);
+    // this is array where we're keeping track of all client connections by storing them on the index which is same as their fd.
+    vector<Conn *> fd2conn;
+
+    // list of fds on which we have to watch for the corresponding event emitted so we can handle read or write according to
+    // the reevent we receive of the corresponding fd.
+    vector<struct pollfd> poll_args;
 
     while (true) {
-        int ev = poll(pollfds.data(), pollfds.size(), -1);
-        if (ev <= 0) {
+
+        poll_args.clear();
+
+        // add the listening socket at index 0 which listens for events from client
+        struct pollfd pollfd = {fd, POLLIN, 0};
+        poll_args.push_back(pollfd);
+
+        // add the accepted connections in poll_args so that their events can be listened to.
+        for (Conn *conn : fd2conn) {
+            if (!conn) {
+                continue;
+            }
+
+            struct pollfd pfd = {conn->fd, POLLERR, 0};
+            if (conn->want_read) {
+                pfd.events |= POLLIN;
+            }
+            if (conn->want_write) {
+                pfd.events |= POLLOUT;
+            }
+            poll_args.push_back(pfd);
+        }
+
+        // poll the fds so that we can handle the one which produce a reevent
+        int ev = poll(poll_args.data(), poll_args.size(), -1);
+
+        if (ev < 0 && errno == EINTR) {
+            continue;
+        }
+
+        if (ev < 0) {
             return -1;
         }
 
-        for (int i=0; i<pollfds.size(); i++) {
-            if (pollfds[i].revents & POLLIN) {
-                if (fd == pollfds[i].fd) {
-                    struct sockaddr_in client_addr = {};
-                    socklen_t client_len = sizeof(client_addr);
-                    int connfd = accept(fd, (struct sockaddr *)&client_addr, &client_len);
-                    if (connfd < 0) {
-                        continue;
-                    }
-                    fd_set_nonblock(connfd);
-                    pollfds.push_back({ .fd = connfd, .events = POLLIN });
-                } else {
-                    int32_t buf = one_request(pollfds[i].fd);
-                    if (buf < 0) {
-                        close(pollfds[i].fd);
-                        pollfds.erase(pollfds.begin() + i);
-                        i--;
-                    }
+        // if received an event from a new client then add it to fd2conn list so that
+        // we can listen to their events in the next iteration of the while loop
+        if (poll_args[0].revents) {
+            Conn* conn = handle_accept(fd);
+
+            if (conn) {
+                if (conn->fd >= fd2conn.size()) {
+                    fd2conn.resize(conn->fd+1);
                 }
+                fd2conn[conn->fd] = conn;
+            }
+        }
+
+        // iterate on the polled fds and see if we received any reevent if yes then act accordingly
+        for (int i=1;i<poll_args.size();i++) {
+            uint32_t updated_reevents = poll_args[i].revents;
+            Conn *conn = fd2conn[poll_args[i].fd];
+            if (updated_reevents & POLLIN) {
+                handle_read(conn);
+            }
+            if (updated_reevents & POLLOUT) {
+                handle_write(conn);
+            }
+
+            if (updated_reevents & POLLERR || conn->want_close) {
+                close(conn->fd);
+                fd2conn[conn->fd] = NULL;
+                delete conn;
             }
         }
     }
