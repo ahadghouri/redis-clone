@@ -7,6 +7,10 @@ using namespace std;
 #include <fcntl.h>
 #include <poll.h>
 #include <vector>
+#include <map>
+
+// this is where data lives in memory as a key value pair
+static std::map<std::string, std::string> g_data;
 
 // this buffer is used in Conn object to store incoming and outgoing data for efficient buffer handling
 struct Buffer {
@@ -71,6 +75,89 @@ static void buf_consume(Buffer *buf, size_t n) {
     buf->data_begin += n;
 }
 
+// this method checks how many strings we received and then sets the number in &out and
+// advance the cur pointer by 4
+static bool read_u32(const uint8_t *&cur, const uint8_t *end, uint32_t &out) {
+    if (cur + 4 > end) {
+        return false;
+    }
+    memcpy(&out, cur, 4);
+    cur += 4;
+    return true;
+}
+
+// this method reads the string in the from the pointer, store it in the array and
+// advance the pointer by the length of the string
+static bool read_str(const uint8_t *&cur, const uint8_t *end, size_t n, string &out) {
+    if (cur + n > end) {
+        return false;
+    }
+    out.assign(cur, cur + n);
+    cur += n;
+    return true;
+}
+
+// this method parses our request by looping of the vector until all the strings have been read
+static int32_t parse_req(const uint8_t *data, size_t size, vector<std::string> &out) {
+    const uint8_t *end = data + size;
+    uint32_t nstr = 0;
+
+    if (!read_u32(data, end, nstr)) {
+        return -1;
+    }
+
+    while (out.size() < nstr) {
+        uint32_t len = 0;
+        if (!read_u32(data, end, len)) {
+            return -1;
+        }
+        out.push_back(string());
+        if (!read_str(data, end, len, out.back())) {
+            return -1;
+        }
+    }
+
+    if (data != end) {
+        return -1;
+    }
+    return 0;
+}
+
+// this implements the query in the request. it implements get, set & del queries.
+// It first appends the length of the data, then the status code then the data, if needed.
+static void do_request(vector<std::string> &cmd, Buffer &out) {
+
+    uint32_t status = 0;
+    uint32_t resp_len = 4;
+
+    if (cmd.size() == 2 && cmd[0] == "get") {
+        auto it = g_data.find(cmd[1]);
+        if (it == g_data.end()) {
+            status = 404;
+            buf_append(&out, (const uint8_t *)&resp_len, 4);
+            buf_append(&out, (const uint8_t *)&status, 4);
+        } else {
+            const string &val = it->second;
+            resp_len += (uint32_t)val.size();
+            buf_append(&out, (const uint8_t *)&resp_len, 4);
+            buf_append(&out, (const uint8_t *)&status, 4);
+            buf_append(&out, (const uint8_t *)val.data(), val.size());
+        }
+    } else if (cmd.size() == 3 && cmd[0] == "set") {
+        g_data[cmd[1]].swap(cmd[2]);
+        buf_append(&out, (const uint8_t *)&resp_len, 4);
+        buf_append(&out, (const uint8_t *)&status, 4);
+    } else if (cmd.size() == 2 && cmd[0] == "del") {
+        g_data.erase(cmd[1]);
+        buf_append(&out, (const uint8_t *)&resp_len, 4);
+        buf_append(&out, (const uint8_t *)&status, 4);
+    } else {
+        status = 400;
+        buf_append(&out, (const uint8_t *)&resp_len, 4);
+        buf_append(&out, (const uint8_t *)&status, 4);
+    }
+}
+
 // first check if we received complete length of our msg, then check that if we receive our complete msg then
 // copy the msg in conn->outgoing and clear the incoming buffer
 static bool try_one_request(Conn *conn) {
@@ -89,9 +176,12 @@ static bool try_one_request(Conn *conn) {
 
     const uint8_t *request = conn->incoming.data_begin + 4;
 
-    printf("Client says: %.*s\n", len, request);
-    buf_append(&conn->outgoing, (const uint8_t *)&len, 4);
-    buf_append(&conn->outgoing, request, len);
+    vector<std::string> cmd;
+    if (parse_req(request, len, cmd) < 0) {
+        conn->want_close = true;
+        return false;
+    }
+    do_request(cmd, conn->outgoing);
     buf_consume(&conn->incoming, 4 + len);
     return true;
 }
