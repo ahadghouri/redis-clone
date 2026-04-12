@@ -7,10 +7,35 @@ using namespace std;
 #include <fcntl.h>
 #include <poll.h>
 #include <vector>
-#include <map>
+#include "hashtable.h"
 
-// this is where data lives in memory as a key value pair
-static std::map<std::string, std::string> g_data;
+struct Entry {
+    HNode node;
+    std::string key;
+    std::string val;
+};
+
+// The global database state
+static struct {
+    HMap db;
+} g_data;
+
+// It solves the problem of 2 same hashes in hashtable for diff objects by
+// comparing the value with the actual value associated with the hash.
+static bool entry_eq(HNode *lhs, HNode *rhs) {
+    struct Entry *le = container_of(lhs, struct Entry, node);
+    struct Entry *re = container_of(rhs, struct Entry, node);
+    return le->key == re->key;
+}
+
+// FNV-1a hash algorithm
+static uint64_t str_hash(const uint8_t *data, size_t len) {
+    uint32_t h = 0x811C9DC5;
+    for (size_t i = 0; i < len; i++) {
+        h = (h ^ data[i]) * 0x01000193;
+    }
+    return h;
+}
 
 // this buffer is used in Conn object to store incoming and outgoing data for efficient buffer handling
 struct Buffer {
@@ -86,7 +111,7 @@ static bool read_u32(const uint8_t *&cur, const uint8_t *end, uint32_t &out) {
     return true;
 }
 
-// this method reads the string in the from the pointer, store it in the array and
+// This method reads the string from the pointer, store it in the array and
 // advance the pointer by the length of the string
 static bool read_str(const uint8_t *&cur, const uint8_t *end, size_t n, string &out) {
     if (cur + n > end) {
@@ -127,28 +152,51 @@ static int32_t parse_req(const uint8_t *data, size_t size, vector<std::string> &
 // It first appends the length of the data, then the status code then the data, if needed.
 static void do_request(vector<std::string> &cmd, Buffer &out) {
 
-    uint32_t status = 0;
+    uint32_t status = 200;
     uint32_t resp_len = 4;
 
     if (cmd.size() == 2 && cmd[0] == "get") {
-        auto it = g_data.find(cmd[1]);
-        if (it == g_data.end()) {
+
+        Entry temp;
+        temp.key = cmd[1];
+        temp.node.hcode = str_hash((uint8_t *)temp.key.data(), temp.key.size());
+        HNode *ptr = hm_lookup(&g_data.db, &temp.node, &entry_eq);
+        if (ptr == nullptr) {
             status = 404;
             buf_append(&out, (const uint8_t *)&resp_len, 4);
             buf_append(&out, (const uint8_t *)&status, 4);
         } else {
-            const string &val = it->second;
+            string val = container_of(ptr, Entry, node)->val;
             resp_len += (uint32_t)val.size();
             buf_append(&out, (const uint8_t *)&resp_len, 4);
             buf_append(&out, (const uint8_t *)&status, 4);
             buf_append(&out, (const uint8_t *)val.data(), val.size());
         }
     } else if (cmd.size() == 3 && cmd[0] == "set") {
-        g_data[cmd[1]].swap(cmd[2]);
-        buf_append(&out, (const uint8_t *)&resp_len, 4);
-        buf_append(&out, (const uint8_t *)&status, 4);
+        Entry temp;
+        temp.key = cmd[1];
+        temp.node.hcode = str_hash((uint8_t *)temp.key.data(), temp.key.size());
+        HNode *ptr = hm_lookup(&g_data.db, &temp.node, &entry_eq);
+        if (ptr == nullptr) {
+            auto *new_entry = new Entry();
+            new_entry->key = cmd[1];
+            new_entry->val = cmd[2];
+            new_entry->node.hcode = str_hash((uint8_t *)new_entry->key.data(), new_entry->key.size());
+            hm_insert(&g_data.db, &new_entry->node);
+        } else {
+            container_of(ptr, Entry, node)->val = cmd[2];
+        }
     } else if (cmd.size() == 2 && cmd[0] == "del") {
-        g_data.erase(cmd[1]);
+        Entry temp;
+        temp.key = cmd[1];
+        temp.node.hcode = str_hash((uint8_t *)temp.key.data(), temp.key.size());
+        HNode *ptr = hm_delete(&g_data.db, &temp.node, &entry_eq);
+        if (ptr == nullptr) {
+            status = 404;
+        } else {
+            delete container_of(ptr, Entry, node);
+        }
+
         buf_append(&out, (const uint8_t *)&resp_len, 4);
         buf_append(&out, (const uint8_t *)&status, 4);
     } else {
