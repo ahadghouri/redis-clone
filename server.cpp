@@ -9,6 +9,15 @@ using namespace std;
 #include <vector>
 #include "hashtable.h"
 
+enum {
+    TAG_NIL = 0,    // nil
+    TAG_ERR = 1,    // error code + msg
+    TAG_STR = 2,    // string
+    TAG_INT = 3,    // int64
+    TAG_DBL = 4,    // double
+    TAG_ARR = 5,    // array
+};
+
 struct Entry {
     HNode node;
     std::string key;
@@ -148,12 +157,47 @@ static int32_t parse_req(const uint8_t *data, size_t size, vector<std::string> &
     return 0;
 }
 
+static void out_nil(Buffer &out) {
+    uint8_t tag = TAG_NIL;
+    buf_append(&out, &tag, 1);
+}
+
+static void out_str(Buffer &out, const char *s, size_t size) {
+    uint8_t tag = TAG_STR;
+    uint32_t len = size;
+    buf_append(&out, &tag, 1);
+    buf_append(&out, (const uint8_t *)&len, 4);
+    buf_append(&out, (const uint8_t *)s, size);
+}
+
+
+static void out_int(Buffer &out, int64_t val) {
+    uint8_t tag = TAG_INT;
+    buf_append(&out, &tag, 1);
+    buf_append(&out, (const uint8_t *)&val, 8);
+}
+
+static void out_arr(Buffer &out, uint32_t n) {
+    uint8_t tag = TAG_ARR;
+    buf_append(&out, &tag, 1);
+    buf_append(&out, (const uint8_t *)&n, 4);
+}
+
+static void response_begin(Buffer &out, size_t *header) {
+    *header = out.data_end - out.data_begin;
+    size_t data = 0;
+    buf_append(&out, (const uint8_t *)&data, 4);
+}
+
+static void response_end(Buffer &out, size_t header) {
+    const size_t len = out.data_end - out.data_begin - header - 4;
+    const uint32_t len_u32 = len;
+    memcpy(out.data_begin + header, &len_u32, 4);
+}
+
 // this implements the query in the request. it implements get, set & del queries.
 // It first appends the length of the data, then the status code then the data, if needed.
 static void do_request(vector<std::string> &cmd, Buffer &out) {
-
-    uint32_t status = 200;
-    uint32_t resp_len = 4;
 
     if (cmd.size() == 2 && cmd[0] == "get") {
 
@@ -162,15 +206,10 @@ static void do_request(vector<std::string> &cmd, Buffer &out) {
         temp.node.hcode = str_hash((uint8_t *)temp.key.data(), temp.key.size());
         HNode *ptr = hm_lookup(&g_data.db, &temp.node, &entry_eq);
         if (ptr == nullptr) {
-            status = 404;
-            buf_append(&out, (const uint8_t *)&resp_len, 4);
-            buf_append(&out, (const uint8_t *)&status, 4);
+            out_nil(out);
         } else {
             string val = container_of(ptr, Entry, node)->val;
-            resp_len += (uint32_t)val.size();
-            buf_append(&out, (const uint8_t *)&resp_len, 4);
-            buf_append(&out, (const uint8_t *)&status, 4);
-            buf_append(&out, (const uint8_t *)val.data(), val.size());
+            out_str(out, val.data(), val.size());
         }
     } else if (cmd.size() == 3 && cmd[0] == "set") {
         Entry temp;
@@ -186,23 +225,20 @@ static void do_request(vector<std::string> &cmd, Buffer &out) {
         } else {
             container_of(ptr, Entry, node)->val = cmd[2];
         }
+        out_nil(out);
     } else if (cmd.size() == 2 && cmd[0] == "del") {
         Entry temp;
         temp.key = cmd[1];
         temp.node.hcode = str_hash((uint8_t *)temp.key.data(), temp.key.size());
         HNode *ptr = hm_delete(&g_data.db, &temp.node, &entry_eq);
         if (ptr == nullptr) {
-            status = 404;
+            out_int(out, 0);
         } else {
             delete container_of(ptr, Entry, node);
+            out_int(out, 1);
         }
-
-        buf_append(&out, (const uint8_t *)&resp_len, 4);
-        buf_append(&out, (const uint8_t *)&status, 4);
     } else {
-        status = 400;
-        buf_append(&out, (const uint8_t *)&resp_len, 4);
-        buf_append(&out, (const uint8_t *)&status, 4);
+        out_nil(out);
     }
 }
 
@@ -229,7 +265,10 @@ static bool try_one_request(Conn *conn) {
         conn->want_close = true;
         return false;
     }
+    size_t header_position = 0;
+    response_begin(conn->outgoing, &header_position);
     do_request(cmd, conn->outgoing);
+    response_end(conn->outgoing, header_position);
     buf_consume(&conn->incoming, 4 + len);
     return true;
 }
